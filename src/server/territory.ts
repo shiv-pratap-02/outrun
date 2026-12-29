@@ -1,27 +1,17 @@
+import { nearRouteEnds } from '@/lib/geo';
 import { sql } from './db';
+import { MAX_GAP_METERS, haversine, isTooFast, routeLoops, type Pt } from './loops';
 
 /** Must match TERRITORY_CELL_DEG in src/lib/geo.ts (~40m tiles). */
 export const CELL_DEG = 0.0004;
 const MAX_CELLS_PER_RUN = 6000;
 const MAX_FILL_BOX_CELLS = 60000;
-const LOOP_CLOSE_METERS = 80;
-const MIN_LOOP_POINTS = 8;
-const MAX_INTERP_SEGMENT_METERS = 400;
+const PHONE_CLOCK_SLACK_MS = 5 * 60 * 1000;
 
-type Pt = [number, number];
 type Cell = [number, number];
 
 const key = (ix: number, iy: number) => `${ix}:${iy}`;
 const toCell = (lng: number, lat: number): Cell => [Math.floor(lng / CELL_DEG), Math.floor(lat / CELL_DEG)];
-
-function haversine(a: Pt, b: Pt): number {
-  const R = 6371000;
-  const rad = Math.PI / 180;
-  const dLat = (b[1] - a[1]) * rad;
-  const dLng = (b[0] - a[0]) * rad;
-  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a[1] * rad) * Math.cos(b[1] * rad) * Math.sin(dLng / 2) ** 2;
-  return 2 * R * Math.asin(Math.sqrt(h));
-}
 
 function pointInPolygon(x: number, y: number, poly: Pt[]): boolean {
   let inside = false;
@@ -45,7 +35,7 @@ export function pathCells(coords: Pt[]): Map<string, Cell> {
     add(p[0], p[1]);
     if (i === 0) continue;
     const prev = coords[i - 1];
-    if (haversine(prev, p) > MAX_INTERP_SEGMENT_METERS) continue;
+    if (haversine(prev, p) > MAX_GAP_METERS) continue;
     const steps = Math.ceil((Math.max(Math.abs(p[0] - prev[0]), Math.abs(p[1] - prev[1])) / CELL_DEG) * 2);
     for (let s = 1; s < steps; s++) {
       const t = s / steps;
@@ -55,21 +45,21 @@ export function pathCells(coords: Pt[]): Map<string, Cell> {
   return cells;
 }
 
-export function loopInteriorCells(coords: Pt[]): Map<string, Cell> | null {
-  if (coords.length < MIN_LOOP_POINTS) return null;
-  if (haversine(coords[0], coords[coords.length - 1]) > LOOP_CLOSE_METERS) return null;
-  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  for (const [x, y] of coords) {
-    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
-    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
-  }
-  const [x0, y0] = toCell(minX, minY);
-  const [x1, y1] = toCell(maxX, maxY);
-  if ((x1 - x0 + 1) * (y1 - y0 + 1) > MAX_FILL_BOX_CELLS) return null;
+export function loopInteriorCells(coords: Pt[]): Map<string, Cell> {
   const inside = new Map<string, Cell>();
-  for (let ix = x0; ix <= x1; ix++) {
-    for (let iy = y0; iy <= y1; iy++) {
-      if (pointInPolygon((ix + 0.5) * CELL_DEG, (iy + 0.5) * CELL_DEG, coords)) inside.set(key(ix, iy), [ix, iy]);
+  for (const loop of routeLoops(coords)) {
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const [x, y] of loop) {
+      minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+      minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+    }
+    const [x0, y0] = toCell(minX, minY);
+    const [x1, y1] = toCell(maxX, maxY);
+    if (inside.size + (x1 - x0 + 1) * (y1 - y0 + 1) > MAX_FILL_BOX_CELLS) continue;
+    for (let ix = x0; ix <= x1; ix++) {
+      for (let iy = y0; iy <= y1; iy++) {
+        if (pointInPolygon((ix + 0.5) * CELL_DEG, (iy + 0.5) * CELL_DEG, loop)) inside.set(key(ix, iy), [ix, iy]);
+      }
     }
   }
   return inside;
@@ -87,49 +77,72 @@ export interface ClaimSummary {
   refreshed: number;
   loop: boolean;
   loopBonus: number;
+  note?: string; // why the run claimed nothing
 }
 
-/** Claim tiles for a saved run. Ownership changes are written to Postgres. */
-export async function claimForRun(runId: string, userId: string, coordinates: Pt[]): Promise<ClaimSummary> {
+/**
+ * Claim tiles for a saved run. Ownership changes are written to Postgres.
+ * A tile belongs to the run that ended last (pauses not counted), so a run that arrives late can't take tiles from a newer one.
+ * Runs that can't be real claim nothing; the run itself is still saved.
+ */
+export async function claimForRun(
+  run: { id: string; userId: string; coordinates: Pt[]; durationSeconds: number; createdAt: string },
+  accountCreatedAt: string
+): Promise<ClaimSummary> {
+  const { userId, coordinates, durationSeconds } = run;
   const summary: ClaimSummary = { claimed: 0, stolen: 0, refreshed: 0, loop: false, loopBonus: 0 };
   if (coordinates.length < 2) return summary;
+  if (isTooFast(coordinates, durationSeconds)) return { ...summary, note: 'Too fast for a run, so it claims no tiles.' };
+  if (Date.parse(run.createdAt) < Date.parse(accountCreatedAt) - PHONE_CLOCK_SLACK_MS) {
+    return { ...summary, note: 'This run is older than your account, so it claims no tiles.' };
+  }
+  const endedAt = new Date(Date.parse(run.createdAt) + durationSeconds * 1000).toISOString();
+  const q = sql();
+  // The run is already saved here, so of two overlapping runs sent at once at least one sees the other.
+  const overlapping = await q`
+    select 1 from runs where user_id = ${userId} and id <> ${run.id} and created_at < ${endedAt}::timestamptz
+      and created_at + duration_seconds * interval '1 second' > ${run.createdAt}::timestamptz limit 1`;
+  if (overlapping.length) {
+    return { ...summary, note: 'You already have a run at that time, so this one claims no tiles.' };
+  }
 
-  const all = new Map(pathCells(coordinates));
-  const interior = loopInteriorCells(coordinates);
-  if (interior) {
-    summary.loop = true;
-    for (const [k, v] of interior) {
-      if (!all.has(k)) {
-        all.set(k, v);
-        summary.loopBonus += 1;
-      }
+  const hidden = nearRouteEnds(coordinates);
+  const all = new Map([...pathCells(coordinates)].filter(([, cell]) => !hidden(...cell)));
+  for (const [k, v] of loopInteriorCells(coordinates)) {
+    if (!all.has(k) && !hidden(...v)) {
+      all.set(k, v);
+      summary.loopBonus += 1;
     }
   }
+  summary.loop = summary.loopBonus > 0;
   const cells = [...all.values()];
-  if (cells.length === 0) return summary;
+  if (cells.length === 0) {
+    return { ...summary, note: 'Tiles near your start and finish are left out for your privacy, so this run claims none.' };
+  }
   const ixs = cells.map((c) => c[0]);
   const iys = cells.map((c) => c[1]);
 
-  const q = sql();
   const existing = await q`
-    select t.ix, t.iy, t.owner_id from territory_cells t
+    select t.ix, t.iy, t.owner_id, t.claimed_at < ${endedAt}::timestamptz as older from territory_cells t
     join unnest(${ixs}::int[], ${iys}::int[]) as u(ix, iy) on u.ix = t.ix and u.iy = t.iy`;
-  const owners = new Map<string, string>();
-  for (const r of existing) owners.set(key(Number(r.ix), Number(r.iy)), String(r.owner_id));
+  const taken = new Map(existing.map((r) => [key(Number(r.ix), Number(r.iy)), r]));
   for (const k of all.keys()) {
-    const o = owners.get(k);
-    if (!o) summary.claimed += 1;
-    else if (o === userId) summary.refreshed += 1;
-    else summary.stolen += 1;
+    const t = taken.get(k);
+    if (!t) summary.claimed += 1;
+    else if (t.owner_id === userId) summary.refreshed += 1;
+    else if (t.older) summary.stolen += 1;
   }
 
   await q`
     insert into territory_cells (ix, iy, owner_id, run_id, claimed_at)
-    select u.ix, u.iy, ${userId}, ${runId}, now() from unnest(${ixs}::int[], ${iys}::int[]) as u(ix, iy)
-    on conflict (ix, iy) do update set owner_id = excluded.owner_id, run_id = excluded.run_id, claimed_at = excluded.claimed_at`;
+    select u.ix, u.iy, ${userId}, ${run.id}, ${endedAt}::timestamptz from unnest(${ixs}::int[], ${iys}::int[]) as u(ix, iy)
+    on conflict (ix, iy) do update set owner_id = excluded.owner_id, run_id = excluded.run_id, claimed_at = excluded.claimed_at
+    where territory_cells.claimed_at < excluded.claimed_at`;
   return summary;
 }
 
+/** What others see instead of the name of someone who chose a private profile. */
+const PRIVATE_NAME = 'Private runner';
 const AREA_SQL_FACTOR = (CELL_DEG * 111320) ** 2;
 
 export async function userTotals(userId: string): Promise<{ tiles: number; areaM2: number }> {
@@ -140,23 +153,29 @@ export async function userTotals(userId: string): Promise<{ tiles: number; areaM
   return { tiles: Number(rows[0].tiles), areaM2: Math.round(Number(rows[0].area)) };
 }
 
+/** The 20 runners with the most tiles, and your own place. */
 export async function leaderboard(meId: string) {
   const rows = await sql()`
-    select u.id, u.name, count(t.ix)::int as tiles,
-           coalesce(sum(${AREA_SQL_FACTOR}::float8 * cos(radians((t.iy + 0.5) * ${CELL_DEG}::float8))), 0)::float8 as area
-    from users u left join territory_cells t on t.owner_id = u.id
-    group by u.id, u.name
-    order by tiles desc, u.name asc`;
-  const ranked = rows.map((r, i) => ({
+    with totals as (
+      select owner_id, count(*)::int as tiles, sum(${AREA_SQL_FACTOR}::float8 * cos(radians((iy + 0.5) * ${CELL_DEG}::float8))) as area
+      from territory_cells group by owner_id
+    ), ranked as (
+      select u.id, case when u.is_public or u.id = ${meId} then u.name else ${PRIVATE_NAME} end as name,
+             coalesce(t.tiles, 0) as tiles, coalesce(t.area, 0)::float8 as area,
+             row_number() over (order by coalesce(t.tiles, 0) desc, u.id) as rank, count(*) over () as runners
+      from users u left join totals t on t.owner_id = u.id
+    )
+    select * from ranked where rank <= 20 or id = ${meId} order by rank`;
+  const ranked = rows.map((r) => ({
     userId: String(r.id),
     name: String(r.name),
     color: ownerColor(String(r.id)),
     tiles: Number(r.tiles),
     areaM2: Math.round(Number(r.area)),
     mine: String(r.id) === meId,
-    rank: i + 1,
+    rank: Number(r.rank),
   }));
-  return { leaders: ranked.slice(0, 20), me: ranked.find((r) => r.mine) ?? null, totalRunners: ranked.length };
+  return { leaders: ranked.filter((r) => r.rank <= 20), me: ranked.find((r) => r.mine) ?? null, totalRunners: Number(rows[0]?.runners ?? 0) };
 }
 
 export async function cellsInBounds(
@@ -170,7 +189,8 @@ export async function cellsInBounds(
     select ix, iy, owner_id from territory_cells
     where ix between ${x0} and ${x1} and iy between ${y0} and ${y1} limit ${limit}`;
   const ids = [...new Set(rows.map((r) => String(r.owner_id)))];
-  const users = ids.length ? await sql()`select id, name from users where id = any(${ids}::text[])` : [];
+  const users = ids.length ? await sql()`
+    select id, case when is_public or id = ${meId} then name else ${PRIVATE_NAME} end as name from users where id = any(${ids}::text[])` : [];
   const names = new Map(users.map((u) => [String(u.id), String(u.name)]));
   const owners = ids.map((id) => ({ userId: id, name: names.get(id) ?? 'Unknown', color: ownerColor(id), mine: id === meId }));
   const index = new Map(ids.map((id, i) => [id, i]));

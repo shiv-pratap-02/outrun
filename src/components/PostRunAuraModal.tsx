@@ -27,7 +27,7 @@ export function PostRunAuraModal({ run, runnerName, onClose, onShareTemplates, t
           type="button"
           onClick={onClose}
           aria-label="Close summary"
-          className="absolute right-3 top-3 flex h-11 w-11 touch-manipulation items-center justify-center rounded-full border border-white/10 bg-white/5 text-zinc-400 transition hover:bg-white/10 hover:text-white"
+          className="absolute right-3 top-3 z-10 flex h-11 w-11 touch-manipulation items-center justify-center rounded-full border border-white/10 bg-white/5 text-zinc-400 transition hover:bg-white/10 hover:text-white"
         >
           <X className="h-4 w-4" />
         </button>
@@ -104,6 +104,7 @@ export function PostRunAuraModal({ run, runnerName, onClose, onShareTemplates, t
                   <p className="text-[11px] text-zinc-400">total tiles</p>
                 </div>
               </div>
+              {territory.note && <p className="mt-2 text-xs text-zinc-300">{territory.note}</p>}
               {territory.loop && (
                 <p className="mt-2 text-xs text-cyan-300">
                   Loop closed! +{territory.loopBonus} tiles inside your circle · {formatArea(territory.totalAreaM2)} owned

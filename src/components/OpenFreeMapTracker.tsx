@@ -20,6 +20,7 @@ interface OpenFreeMapTrackerProps {
   onUserPan?: () => void;
   is3D?: boolean;
   northSignal?: number;
+  fitSignal?: number; // changes when the whole route should come into view
   onBearingChange?: (bearing: number) => void;
   territory?: TerritoryData | null;
   showTerritory?: boolean;
@@ -54,6 +55,7 @@ export function OpenFreeMapTracker({
   onUserPan,
   is3D = true,
   northSignal = 0,
+  fitSignal = 0,
   onBearingChange,
   territory = null,
   showTerritory = true,
@@ -240,21 +242,24 @@ export function OpenFreeMapTracker({
 
     // Live runner position marker
     const markerEl = document.createElement('div');
-    markerEl.className = 'relative flex h-8 w-8 items-center justify-center pointer-events-none';
+    markerEl.className = 'flex h-8 w-8 items-center justify-center pointer-events-none';
 
-    const pulseRing = document.createElement('span');
-    pulseRing.className =
-      'absolute inset-0 rounded-full bg-cyan-400/45 animate-ping';
+    // Light cone that shows which way you face. Hidden until the phone's compass answers.
+    const cone = document.createElement('span');
+    cone.hidden = true;
+    cone.dataset.cone = '';
+    cone.className = 'absolute bottom-1/2 left-1/2 h-14 w-12 -translate-x-1/2 bg-gradient-to-t from-white/80 to-transparent';
+    cone.style.clipPath = 'polygon(0 0, 100% 0, 50% 100%)';
 
     const coreDot = document.createElement('div');
     coreDot.className =
-      'relative h-4 w-4 rounded-full border-2 border-white bg-gradient-to-tr from-indigo-500 to-cyan-400 shadow-[0_0_20px_rgba(34,211,238,0.95)]';
+      'relative h-6 w-6 rounded-full border-4 border-white bg-[#1414ff]';
     markerDotRef.current = coreDot;
 
-    markerEl.appendChild(pulseRing);
+    markerEl.appendChild(cone);
     markerEl.appendChild(coreDot);
 
-    const marker = new maplibregl.Marker({ element: markerEl })
+    const marker = new maplibregl.Marker({ element: markerEl, rotationAlignment: 'map', pitchAlignment: 'viewport' })
       .setLngLat(currentPosition)
       .addTo(map);
 
@@ -291,11 +296,22 @@ export function OpenFreeMapTracker({
     map.on('moveend', reportViewport);
     map.on('load', reportViewport);
 
+    // Android reports the direction from north as "absolute" alpha, iPhones as webkitCompassHeading
+    const onOrientation = (e: DeviceOrientationEvent & { webkitCompassHeading?: number }) => {
+      const heading = e.webkitCompassHeading ?? (e.absolute && e.alpha !== null ? 360 - e.alpha : null);
+      if (heading === null) return;
+      cone.hidden = false;
+      marker.setRotation(heading + (window.screen.orientation?.angle ?? 0));
+    };
+    const orientationEvent = 'ondeviceorientationabsolute' in window ? 'deviceorientationabsolute' : 'deviceorientation';
+    window.addEventListener(orientationEvent as 'deviceorientation', onOrientation);
+
     mapRef.current = map;
     markerRef.current = marker;
     startMarkerRef.current = startMarker;
 
     return () => {
+      window.removeEventListener(orientationEvent as 'deviceorientation', onOrientation);
       startMarker.remove();
       marker.remove();
       map.remove();
@@ -346,6 +362,12 @@ export function OpenFreeMapTracker({
     }
   }, [coordinates, auraTheme, currentPosition, isTracking]);
 
+  // Back from a look at the whole route, or running again after a pause: close enough to see the streets again
+  useEffect(() => {
+    const map = mapRef.current;
+    if (map && followRunner && map.getZoom() < 14) map.jumpTo({ zoom: 15 });
+  }, [followRunner, isTracking]);
+
   useEffect(() => {
     const marker = markerRef.current;
     const map = mapRef.current;
@@ -378,10 +400,9 @@ export function OpenFreeMapTracker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [territory, showTerritory, liveTiles]);
 
-  // When not recording, zoom out so a saved / just-finished route fits the screen
-  useEffect(() => {
+  function fitRoute() {
     const map = mapRef.current;
-    if (!map || isTracking || coordinates.length < 2) return;
+    if (!map || coordinates.length < 2) return;
     const b = new maplibregl.LngLatBounds(coordinates[0], coordinates[0]);
     coordinates.forEach((c) => b.extend(c));
     map.fitBounds(b, {
@@ -389,7 +410,18 @@ export function OpenFreeMapTracker({
       maxZoom: 17,
       duration: 800,
     });
+  }
+
+  // When not recording, zoom out so a saved / just-finished route fits the screen
+  useEffect(() => {
+    if (!isTracking) fitRoute();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [coordinates, isTracking]);
+
+  useEffect(() => {
+    if (fitSignal > 0) fitRoute();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fitSignal]);
 
   return (
     <div className="relative h-full w-full">

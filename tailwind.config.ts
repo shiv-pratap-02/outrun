@@ -28,6 +28,8 @@ const config: Config = {
           'system-ui',
           'sans-serif',
         ],
+        serif: ['"Instrument Serif"', 'Georgia', 'serif'],
+        geist: ['"Geist Mono"', 'ui-monospace', 'monospace'],
         mono: [
           '"SF Mono"',
           'ui-monospace',

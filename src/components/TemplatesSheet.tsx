@@ -8,6 +8,8 @@ import { createEngine } from '@/lib/auraEngine';
 interface TemplatesSheetProps {
   runs: RunSession[];
   initialRunId?: string;
+  loaded: boolean;
+  loadRoute: (run: RunSession) => Promise<[number, number][]>;
   onClose: () => void;
 }
 
@@ -78,6 +80,9 @@ const FONTS: [string, string][] = [
 const ACCENTS = ['#ff5a1f', '#ffd400', '#35e08a', '#38bdf8', '#ff4d9d', '#ffffff'];
 const TEXT_COLORS = ['', '#ffffff', '#111111', '#ffd400', '#ff3b30', '#34c759', '#38bdf8'];
 
+const KM_PER_MI = 1.609344;
+const M_PER_FT = 0.3048;
+
 const pad = (n: number) => String(n).padStart(2, '0');
 
 function fmtTime(totalSeconds: number): string {
@@ -118,12 +123,30 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   );
 }
 
-export function TemplatesSheet({ runs, initialRunId, onClose }: TemplatesSheetProps) {
+export function TemplatesSheet({ runs, initialRunId, loaded, loadRoute, onClose }: TemplatesSheetProps) {
   const engine = useMemo(() => createEngine(), []);
   const templateKeys = useMemo(() => Object.keys(engine.TP), [engine]);
 
   const [runId, setRunId] = useState(initialRunId ?? runs[0]?.id ?? '');
   const run = useMemo(() => runs.find((r) => r.id === runId) ?? runs[0], [runs, runId]);
+
+  // Until the chosen run's route is here, nothing is drawn or shared, or the card would go out without it
+  const [route, setRoute] = useState<{ runId: string; points: [number, number][] } | null>(null);
+  const [routeFailed, setRouteFailed] = useState(false);
+  const [routeTry, setRouteTry] = useState(0);
+  const routeReady = !!run && route?.runId === run.id;
+  useEffect(() => {
+    if (!run) return;
+    let alive = true;
+    setRouteFailed(false);
+    loadRoute(run)
+      .then((points) => alive && setRoute({ runId: run.id, points }))
+      .catch(() => alive && setRouteFailed(true));
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [run?.id, routeTry]);
 
   const [tpl, setTpl] = useState('day');
   const [mode, setMode] = useState('a');
@@ -171,7 +194,7 @@ export function TemplatesSheet({ runs, initialRunId, onClose }: TemplatesSheetPr
         secs += r.durationSeconds;
       }
     });
-    return { days: days.map((d) => Math.round(d * 10) / 10), km, count, secs };
+    return { days, km, count, secs };
   }, [runs]);
 
   const [inputs, setInputs] = useState<Inputs>(() => ({
@@ -199,6 +222,38 @@ export function TemplatesSheet({ runs, initialRunId, onClose }: TemplatesSheetPr
 
   const set = <K extends keyof Inputs>(k: K, v: Inputs[K]) => setInputs((p) => ({ ...p, [k]: v }));
 
+  // Distances of the selected run and this week, as shown in the chosen unit
+  function distances(unit: Inputs['unit']) {
+    const km = unit === 'mi' ? KM_PER_MI : 1;
+    return {
+      dist: ((run?.distanceMeters ?? 0) / 1000 / km).toFixed(2),
+      td: (week.km / km).toFixed(1),
+      rc: week.days.map((d) => Math.round((d / km) * 10) / 10).join(','),
+    };
+  }
+
+  // Switch unit: unedited distances come from the run itself, typed-in values are converted
+  function setUnit(unit: Inputs['unit']) {
+    setInputs((p) => {
+      if (unit === p.unit) return p;
+      const convert = (v: string, factor: number, digits: number) =>
+        v.trim() && Number.isFinite(Number(v))
+          ? (unit === 'mi' ? Number(v) / factor : Number(v) * factor).toFixed(digits)
+          : v;
+      const from = distances(p.unit);
+      const to = distances(unit);
+      return {
+        ...p,
+        unit,
+        dist: p.dist === from.dist ? to.dist : convert(p.dist, KM_PER_MI, 3),
+        td: p.td === from.td ? to.td : convert(p.td, KM_PER_MI, 1),
+        rc: p.rc === from.rc ? to.rc : p.rc.split(',').map((v) => convert(v, KM_PER_MI, 1)).join(','),
+        elev: convert(p.elev, M_PER_FT, 0),
+        te: convert(p.te, M_PER_FT, 0),
+      };
+    });
+  }
+
   // Prefill the editable stats from the selected run
   useEffect(() => {
     if (!run) return;
@@ -212,18 +267,17 @@ export function TemplatesSheet({ runs, initialRunId, onClose }: TemplatesSheetPr
     setInputs((p) => ({
       ...p,
       title: run.title,
-      dist: (run.distanceMeters / 1000).toFixed(2),
+      ...distances('km'),
       unit: 'km',
       time: fmtTime(run.durationSeconds),
       date: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`,
       st: `${pad(d.getHours())}:${pad(d.getMinutes())}`,
       cal: String(run.calories),
       loc: p.loc || savedLoc,
-      td: week.km.toFixed(1),
       tr: String(week.count),
       tt: fmtTime(week.secs),
-      rc: week.days.join(','),
     }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [run, week]);
 
   useEffect(() => {
@@ -248,9 +302,14 @@ export function TemplatesSheet({ runs, initialRunId, onClose }: TemplatesSheetPr
       setFontsReady(true);
       return;
     }
-    Promise.all(
-      ['Anton', 'Caveat', 'Instrument Serif', 'Inter', 'Space Mono'].map((f) => fonts.load(`40px "${f}"`))
-    )
+    // The font list loads after the page, so it can still be on its way. After 5 seconds the phone's own fonts must do.
+    const list = document.querySelector<HTMLLinkElement>('link[href*="fonts.googleapis.com/css2"]');
+    new Promise<unknown>((resolve) => {
+      if (!list || list.sheet) return resolve(null);
+      list.addEventListener('load', resolve);
+      window.setTimeout(resolve, 5000);
+    })
+      .then(() => Promise.all(['Anton', 'Caveat', 'Instrument Serif', 'Inter', 'Space Mono'].map((f) => fonts.load(`40px "${f}"`))))
       .then(() =>
         Promise.all([
           fonts.load('italic 40px "Instrument Serif"'),
@@ -280,7 +339,7 @@ export function TemplatesSheet({ runs, initialRunId, onClose }: TemplatesSheetPr
 
   // Draw the preview + thumbnails (debounced; thumbnails painted in small batches)
   useEffect(() => {
-    if (!run || !fontsReady) return;
+    if (!route || !routeReady || !fontsReady) return;
     const job = ++paintJob.current;
     const timer = window.setTimeout(() => {
       engine.setInputs(inputs);
@@ -294,7 +353,7 @@ export function TemplatesSheet({ runs, initialRunId, onClose }: TemplatesSheetPr
         col: look.col,
         ff: look.ff,
         img: imgRef.current,
-        route: run.coordinates.map(([lng, lat]) => [lat, lng]),
+        route: route.points.map(([lng, lat]) => [lat, lng]),
         splits: null,
         tpl,
       });
@@ -315,7 +374,7 @@ export function TemplatesSheet({ runs, initialRunId, onClose }: TemplatesSheetPr
       step();
     }, 90);
     return () => window.clearTimeout(timer);
-  }, [engine, run, inputs, look, tpl, hasPhoto, fontsReady, visibleKeys]);
+  }, [engine, route, routeReady, inputs, look, tpl, hasPhoto, fontsReady, visibleKeys]);
 
   function pick(k: string) {
     setTpl(k);
@@ -425,13 +484,32 @@ export function TemplatesSheet({ runs, initialRunId, onClose }: TemplatesSheetPr
 
       {!run ? (
         <div className="flex flex-1 flex-col items-center justify-center px-8 text-center">
-          <p className="text-base font-semibold">No runs yet</p>
-          <p className="mt-1 text-sm text-zinc-400">Finish a run and your stats become shareable story cards here.</p>
+          <p className="text-base font-semibold">{loaded ? 'No runs yet' : "Your runs haven't loaded yet"}</p>
+          <p className="mt-1 text-sm text-zinc-400">
+            {loaded ? 'Finish a run and your stats become shareable story cards here.' : 'Check your connection.'}
+          </p>
         </div>
       ) : (
         <>
           {/* Live preview (full 1080x1920 canvas scaled to fit) */}
-          <div className="flex h-[36dvh] shrink-0 items-center justify-center px-4">
+          <div className="relative flex h-[36dvh] shrink-0 items-center justify-center px-4">
+            {!routeReady && (
+              <div
+                role="status"
+                className="absolute inset-0 z-10 flex items-center justify-center gap-3 bg-obsidian/90 px-4 text-sm text-zinc-300"
+              >
+                {routeFailed ? "Couldn't load this run's route." : 'Loading the route…'}
+                {routeFailed && (
+                  <button
+                    type="button"
+                    onClick={() => setRouteTry((n) => n + 1)}
+                    className="min-h-[44px] shrink-0 touch-manipulation rounded-xl bg-white/10 px-4 font-semibold active:scale-[0.98]"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            )}
             <canvas
               ref={previewRef}
               width={1080}
@@ -450,7 +528,7 @@ export function TemplatesSheet({ runs, initialRunId, onClose }: TemplatesSheetPr
           <div className="grid shrink-0 grid-cols-[1fr_auto_auto] gap-2.5 px-4 pt-3">
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || !routeReady}
               onClick={() => handle('share')}
               className="flex min-h-[50px] touch-manipulation items-center justify-center gap-2 rounded-2xl bg-orange-500 text-sm font-bold disabled:opacity-60"
             >
@@ -459,7 +537,7 @@ export function TemplatesSheet({ runs, initialRunId, onClose }: TemplatesSheetPr
             </button>
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || !routeReady}
               onClick={() => handle('copy')}
               aria-label="Copy image"
               className="flex min-h-[50px] min-w-[50px] touch-manipulation items-center justify-center rounded-2xl border border-white/10 bg-white/5 disabled:opacity-60"
@@ -468,7 +546,7 @@ export function TemplatesSheet({ runs, initialRunId, onClose }: TemplatesSheetPr
             </button>
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || !routeReady}
               onClick={() => handle('save')}
               aria-label="Save as PNG"
               className="flex min-h-[50px] min-w-[50px] touch-manipulation items-center justify-center rounded-2xl border border-white/10 bg-white/5 disabled:opacity-60"
@@ -691,7 +769,7 @@ export function TemplatesSheet({ runs, initialRunId, onClose }: TemplatesSheetPr
                     <input className={inputCls} type="number" step="0.01" inputMode="decimal" value={inputs.dist} onChange={(e) => set('dist', e.target.value)} />
                   </Field>
                   <Field label="Unit">
-                    <select className={inputCls} value={inputs.unit} onChange={(e) => set('unit', e.target.value as 'km' | 'mi')}>
+                    <select className={inputCls} value={inputs.unit} onChange={(e) => setUnit(e.target.value as Inputs['unit'])}>
                       <option value="km">km</option>
                       <option value="mi">mi</option>
                     </select>

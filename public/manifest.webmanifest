@@ -1,7 +1,7 @@
 {
   "name": "Aura Run",
   "short_name": "Aura Run",
-  "description": "Share Aura-inspired GPS running tracker powered by OpenFreeMap",
+  "description": "Track your runs on a live map, claim territory as you go, and share the result.",
   "start_url": "/",
   "display": "standalone",
   "orientation": "portrait",

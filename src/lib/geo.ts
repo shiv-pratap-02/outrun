@@ -4,7 +4,6 @@ export interface OpenFreeMapStyleOption {
   key: OpenFreeMapStyleKey;
   label: string;
   url: string;
-  isDark: boolean;
 }
 
 export const OPENFREEMAP_STYLES: OpenFreeMapStyleOption[] = [
@@ -12,25 +11,21 @@ export const OPENFREEMAP_STYLES: OpenFreeMapStyleOption[] = [
     key: 'dark',
     label: 'Obsidian Dark',
     url: 'https://tiles.openfreemap.org/styles/dark',
-    isDark: true,
   },
   {
     key: 'fiord',
     label: 'Fiord Night',
     url: 'https://tiles.openfreemap.org/styles/fiord',
-    isDark: true,
   },
   {
     key: 'liberty',
     label: 'Liberty',
     url: 'https://tiles.openfreemap.org/styles/liberty',
-    isDark: false,
   },
   {
     key: 'positron',
     label: 'Positron',
     url: 'https://tiles.openfreemap.org/styles/positron',
-    isDark: false,
   },
 ];
 
@@ -83,6 +78,28 @@ export function haversineMeters(a: [number, number], b: [number, number]): numbe
   return 2 * R * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
 }
 
+export interface GpsFix {
+  point: [number, number];
+  accuracy: number; // metres
+  timestamp: number; // ms
+  anchor?: boolean; // first point after Start or Resume, no distance counted from it yet
+}
+
+const MIN_STEP_METERS = 3;
+const MAX_SPEED_MPS = 12; // ~43 km/h, faster is a GPS spike
+
+/** Metres to add to the run for a new GPS fix. 0: it corrects the last point, so it takes its place. null: ignore it. */
+export function gpsStep(last: GpsFix, fix: GpsFix): number | null {
+  const meters = haversineMeters(last.point, fix.point);
+  // A much better fix inside the first one's error range shows where you already were, not that you moved.
+  // Only for the first point: later in a run this would throw away real distance.
+  if (last.anchor && fix.accuracy * 2 <= last.accuracy && meters <= last.accuracy) return 0;
+  const seconds = Math.max(0.5, (fix.timestamp - last.timestamp) / 1000);
+  // Ignore drift inside the error circle and impossible GPS teleports
+  const minStep = Math.max(MIN_STEP_METERS, Math.min(fix.accuracy * 0.4, 12));
+  return meters < minStep || meters / seconds > MAX_SPEED_MPS ? null : meters;
+}
+
 export function formatDuration(totalSeconds: number): string {
   const safe = Math.max(0, Math.floor(totalSeconds));
   const hrs = Math.floor(safe / 3600);
@@ -110,30 +127,27 @@ export function formatDistanceKm(meters: number): string {
   return (Math.max(0, meters) / 1000).toFixed(2);
 }
 
-/**
- * Generates a realistic closed running loop around a center coordinate
- * so desktop users can preview live OpenFreeMap tracking indoors.
- */
-export function buildSimulatedRouteLoop(center: [number, number], steps = 120): [number, number][] {
-  const [lng, lat] = center;
-  const points: [number, number][] = [];
-  const radiusLat = 0.0042;
-  const radiusLng = 0.0052;
-
-  for (let i = 0; i <= steps; i++) {
-    const theta = (i / steps) * Math.PI * 2;
-    const organicWobble = 1 + 0.14 * Math.sin(theta * 3) + 0.06 * Math.cos(theta * 5);
-    const pointLng = lng + Math.cos(theta) * radiusLng * organicWobble;
-    const pointLat = lat + Math.sin(theta) * radiusLat * organicWobble;
-    points.push([Number(pointLng.toFixed(6)), Number(pointLat.toFixed(6))]);
-  }
-  return points;
-}
-
-/** Must match CELL_DEG in backend/src/territory.js (~40m tiles). */
+/** Must match CELL_DEG in src/server/territory.ts (~40m tiles). */
 export const TERRITORY_CELL_DEG = 0.0004;
 
-/** Tiles a route passes through (live preview while running; the server is authoritative). */
+// shortcut: 5 tiles are about 200 m in India but only 110 m wide at 60° north, scale with latitude if it's used there
+const PRIVACY_BLOCK_TILES = 5;
+
+/**
+ * Tells which tiles are too close to the start or finish to claim. Anyone can see claimed tiles, and people start at home.
+ * It covers the fixed block of tiles the point is in and the 8 blocks around it. A circle around the point would have
+ * the home in its middle, and an area that moves with every run would shrink to the home once you compare a few runs.
+ */
+export function nearRouteEnds(coords: [number, number][]): (ix: number, iy: number) => boolean {
+  const block = (tile: number) => Math.floor(tile / PRIVACY_BLOCK_TILES);
+  const ends = (coords.length ? [coords[0], coords[coords.length - 1]] : []).map(([lng, lat]) => [
+    block(Math.floor(lng / TERRITORY_CELL_DEG)),
+    block(Math.floor(lat / TERRITORY_CELL_DEG)),
+  ]);
+  return (ix, iy) => ends.some(([bx, by]) => Math.abs(block(ix) - bx) <= 1 && Math.abs(block(iy) - by) <= 1);
+}
+
+/** Tiles a route would claim if it ended here (live preview while running; the server is authoritative). */
 export function routeTiles(coords: [number, number][]): [number, number][] {
   const seen = new Map<string, [number, number]>();
   const add = (lng: number, lat: number) => {
@@ -155,7 +169,8 @@ export function routeTiles(coords: [number, number][]): [number, number][] {
       add(prev[0] + (p[0] - prev[0]) * t, prev[1] + (p[1] - prev[1]) * t);
     }
   }
-  return [...seen.values()];
+  const hidden = nearRouteEnds(coords);
+  return [...seen.values()].filter(([ix, iy]) => !hidden(ix, iy));
 }
 
 export function formatArea(m2: number): string {

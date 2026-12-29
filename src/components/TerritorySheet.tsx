@@ -83,6 +83,9 @@ export function TerritorySheet({ refreshKey, onClose }: TerritorySheetProps) {
             Cross rivals to steal their tiles
           </div>
         </div>
+        <p className="mt-2 text-center text-[11px] text-zinc-400">
+          Tiles near your start and finish are left out to keep your home private.
+        </p>
 
         {/* Leaderboard */}
         <h3 className="mt-5 flex items-center gap-2 text-xs font-semibold tracking-[0.18em] text-zinc-400 uppercase">

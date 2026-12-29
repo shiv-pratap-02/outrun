@@ -1,17 +1,19 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
-  Activity,
   Check,
+  ChevronRight,
   Circle,
   CircleUser,
-  Compass,
   Flag,
-  Flame,
+  Footprints,
   History,
   LogOut,
+  Maximize2,
+  Minimize2,
   Navigation,
   Pause,
   PersonStanding,
@@ -20,17 +22,18 @@ import {
   Settings,
   Square,
   Sticker,
-  Timer,
   Trophy,
   X,
 } from 'lucide-react';
 import { AuraLogo } from '@/components/AuraLogo';
+import { DeleteAccount } from '@/components/DeleteAccount';
 import { OpenFreeMapTracker } from '@/components/OpenFreeMapTracker';
 import { PostRunAuraModal } from '@/components/PostRunAuraModal';
 import { TemplatesSheet } from '@/components/TemplatesSheet';
 import { TerritorySheet } from '@/components/TerritorySheet';
 import {
-  AuraUser,
+  ApiError,
+  CurrentUser,
   MapBounds,
   RunSession,
   TerritoryData,
@@ -38,6 +41,7 @@ import {
   clearStoredToken,
   createRun,
   fetchCurrentUser,
+  fetchRun,
   fetchRuns,
   fetchTerritory,
   getStoredToken,
@@ -45,21 +49,35 @@ import {
 import {
   AURA_THEMES,
   AuraThemeKey,
+  GpsFix,
   OPENFREEMAP_STYLES,
   OpenFreeMapStyleKey,
   formatDistanceKm,
   formatDuration,
   formatPace,
-  haversineMeters,
+  gpsStep,
   routeTiles,
 } from '@/lib/geo';
+import { notifyRunSaved } from '@/lib/notify';
+import { addPending, forgetUser, newRunId, readDraft, readPending, removePending, saveDraft } from '@/lib/runStore';
 
 // Fallback center if device location hasn't resolved yet
 const DEFAULT_CENTER: [number, number] = [77.5946, 12.9763];
 const MAX_ACCEPTABLE_ACCURACY_METERS = 80; // fixes worse than this are not counted toward distance
 const MAX_DISPLAY_ACCURACY_METERS = 500; // fixes worse than this never move the marker
-const MIN_STEP_DISTANCE_METERS = 3;
-const MAX_RUNNING_SPEED_MPS = 12; // ~43 km/h upper bound to reject GPS spikes
+const TERRITORY_RELOAD_MS = 30_000;
+
+/** True when any edge of the map view moved by more than a fifth of the view. */
+function viewShifted(from: MapBounds, to: MapBounds): boolean {
+  const lng = (to.maxLng - to.minLng) / 5;
+  const lat = (to.maxLat - to.minLat) / 5;
+  return (
+    Math.abs(to.minLng - from.minLng) > lng ||
+    Math.abs(to.maxLng - from.maxLng) > lng ||
+    Math.abs(to.minLat - from.minLat) > lat ||
+    Math.abs(to.maxLat - from.maxLat) > lat
+  );
+}
 
 function haptic(pattern: number | number[] = 12) {
   if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
@@ -69,7 +87,7 @@ function haptic(pattern: number | number[] = 12) {
 
 export default function TrackPage() {
   const router = useRouter();
-  const [user, setUser] = useState<AuraUser | null>(null);
+  const [user, setUser] = useState<CurrentUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
 
   const [mapStyle, setMapStyle] = useState<OpenFreeMapStyleKey>('dark');
@@ -84,11 +102,12 @@ export default function TrackPage() {
   const [gpsAccuracy, setGpsAccuracy] = useState<number | null>(null);
   const [gpsNotice, setGpsNotice] = useState<string | null>(null);
 
-  const [savingRun, setSavingRun] = useState(false);
+  const [busyText, setBusyText] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<{ text: string; retry: () => void } | null>(null);
   const [savedRuns, setSavedRuns] = useState<RunSession[]>([]);
   const [completedRun, setCompletedRun] = useState<RunSession | null>(null);
   const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
-  const [confirmStop, setConfirmStop] = useState(false);
+  const [showAllStats, setShowAllStats] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
   const [showTerritorySheet, setShowTerritorySheet] = useState(false);
@@ -97,56 +116,141 @@ export default function TrackPage() {
   const [completedTerritory, setCompletedTerritory] = useState<TerritoryResult | null>(null);
   const [territoryRefresh, setTerritoryRefresh] = useState(0);
   const viewportRef = useRef<MapBounds | null>(null);
+  const territoryLoadRef = useRef<{ bounds: MapBounds; at: number } | null>(null);
   const [is3D, setIs3D] = useState(true);
   const [bearing, setBearing] = useState(0);
   const [northSignal, setNorthSignal] = useState(0);
+  const [fitSignal, setFitSignal] = useState(0);
   const [confirmLogout, setConfirmLogout] = useState(false);
 
   const runStatusRef = useRef<'idle' | 'running' | 'paused'>('idle');
-  const lastFixRef = useRef<{ point: [number, number]; accuracy: number; timestamp: number } | null>(null);
+  const lastFixRef = useRef<GpsFix | null>(null);
   const hasGoodFixRef = useRef(false);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
-  const lastSampleRef = useRef<{ point: [number, number]; timestamp: number } | null>(null);
+  const lastSampleRef = useRef<GpsFix | null>(null);
   const needsResumeAnchorRef = useRef(false);
+  const runIdRef = useRef('');
+  const startedAtRef = useRef('');
+  const uploadingRef = useRef(false);
+  const routesRef = useRef(new Map<string, [number, number][]>());
+  const wantedRouteRef = useRef('');
   runStatusRef.current = runStatus;
 
-  // Verify session and load user + recent runs from Express API
-  useEffect(() => {
-    let active = true;
+  function showSyncError(
+    err: unknown,
+    text = "Can't sync right now. New runs are kept on this phone until it works.",
+    retry: () => void = sync
+  ) {
+    const reason = err instanceof ApiError ? err.message : 'No connection.';
+    setSyncError({ text: `${text} (${reason})`, retry });
+  }
 
-    async function bootstrap() {
-      const token = getStoredToken();
-      if (!token) {
+  // Send any runs still waiting on this phone, then load user + recent runs. If one fails, the other still happens.
+  async function sync() {
+    setSyncError(null);
+    await uploadPending();
+    try {
+      const [{ user: me }, { runs }] = await Promise.all([fetchCurrentUser(), fetchRuns()]);
+      if (!me.onboarded && runStatusRef.current === 'idle') {
+        router.replace('/welcome');
+        return;
+      }
+      setUser(me);
+      // Keep the runs already here: one may have been saved after the server made this list.
+      setSavedRuns((prev) =>
+        [...prev, ...runs.filter((r) => !prev.some((p) => p.id === r.id))].sort((a, b) =>
+          b.createdAt.localeCompare(a.createdAt)
+        )
+      );
+    } catch (err) {
+      // Only a rejected session signs you out, and never during a run. An outage doesn't.
+      if (err instanceof ApiError && err.status === 401 && runStatusRef.current === 'idle') {
+        clearStoredToken();
         router.replace('/login');
         return;
       }
-
-      try {
-        const [{ user: me }, { runs }] = await Promise.all([
-          fetchCurrentUser(),
-          fetchRuns(),
-        ]);
-        if (!active) return;
-        setUser(me);
-        setSavedRuns(runs);
-        setAuthReady(true);
-      } catch {
-        clearStoredToken();
-        if (active) router.replace('/login');
-      }
+      showSyncError(err);
     }
+  }
 
-    bootstrap();
-    return () => {
-      active = false;
-    };
+  async function uploadPending() {
+    if (uploadingRef.current) return;
+    uploadingRef.current = true;
+    setSyncError(null);
+    try {
+      for (let next = readPending()[0]; next; next = readPending()[0]) {
+        setBusyText('Saving your run…');
+        const { run, territory: terr } = await createRun(next);
+        removePending(next.id);
+        notifyRunSaved(run.title);
+        setSavedRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
+        setTerritoryRefresh((n) => n + 1);
+        if (runStatusRef.current === 'idle') {
+          setCompletedRun(run);
+          setCompletedTerritory(terr ?? null);
+        }
+      }
+    } catch (err) {
+      showSyncError(err);
+    } finally {
+      uploadingRef.current = false;
+      setBusyText(null);
+    }
+  }
+
+  useEffect(() => {
+    if (!getStoredToken()) {
+      router.replace('/login');
+      return;
+    }
+    // Signed in on this phone: open right away, because the network can take long outdoors
+    setAuthReady(true);
+    // A run that was cut off by a refresh or a closed tab comes back paused
+    const draft = readDraft();
+    if (draft) {
+      runIdRef.current = draft.id;
+      startedAtRef.current = draft.startedAt;
+      needsResumeAnchorRef.current = true;
+      setElapsedSeconds(draft.elapsedSeconds);
+      setDistanceMeters(draft.distanceMeters);
+      setCoordinates(draft.coordinates);
+      setRunStatus('paused');
+    }
+    sync();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [router]);
+
+  // Back online: send what's waiting, but never interrupt a run in progress
+  useEffect(() => {
+    const onOnline = () => {
+      if (runStatusRef.current === 'idle') sync();
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [router]);
+
+  // Keep the run in progress on the phone: on every new point, and every 5 seconds without one
+  useEffect(() => {
+    if (runStatus === 'idle') return;
+    saveDraft({
+      id: runIdRef.current,
+      startedAt: startedAtRef.current,
+      elapsedSeconds,
+      distanceMeters,
+      coordinates,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runStatus, coordinates, Math.floor(elapsedSeconds / 5)]);
 
   // Load territory tiles for the part of the map you're looking at
   async function loadTerritory(bounds: MapBounds | null) {
     if (!bounds) return;
+    const load = { bounds, at: Date.now() };
+    territoryLoadRef.current = load;
     try {
-      setTerritory(await fetchTerritory(bounds));
+      const data = await fetchTerritory(bounds);
+      if (territoryLoadRef.current === load) setTerritory(data); // a slow older answer must not replace a newer one
     } catch {
       /* territory overlay is optional; ignore network errors */
     }
@@ -154,7 +258,11 @@ export default function TrackPage() {
 
   function handleViewportChange(bounds: MapBounds) {
     viewportRef.current = bounds;
-    if (showTerritory) loadTerritory(bounds);
+    if (!showTerritory) return;
+    // While the map follows you it moves with every GPS update, so small moves only reload every 30 seconds
+    const last = territoryLoadRef.current;
+    if (followRunner && last && Date.now() - last.at < TERRITORY_RELOAD_MS && !viewShifted(last.bounds, bounds)) return;
+    loadTerritory(bounds);
   }
 
   useEffect(() => {
@@ -213,20 +321,15 @@ export default function TrackPage() {
     };
   }, [runStatus]);
 
-  // Auto-cancel the "tap again to stop" prompt so a stray tap can't end a run later
-  useEffect(() => {
-    if (!confirmStop) return;
-    const t = window.setTimeout(() => setConfirmStop(false), 3000);
-    return () => window.clearTimeout(t);
-  }, [confirmStop]);
-
-  // Elapsed time ticker while actively running
+  // Elapsed time while actively running. Uses the clock, because phones slow down or stop timers in the background.
   useEffect(() => {
     if (runStatus !== 'running') return;
+    const startedAt = Date.now() - elapsedSeconds * 1000;
     const timer = window.setInterval(() => {
-      setElapsedSeconds((prev) => prev + 1);
+      setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
     }, 1000);
     return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runStatus]);
 
   // Always-on GPS watch: the map follows you in real time before, during and after a run.
@@ -252,7 +355,8 @@ export default function TrackPage() {
         const running = runStatusRef.current === 'running';
 
         setGpsAccuracy(accuracy);
-        lastFixRef.current = { point, accuracy, timestamp: now };
+        const fix = { point, accuracy, timestamp: now };
+        lastFixRef.current = fix;
 
         // Very poor fixes (cell-tower / Wi-Fi guesses) never move the marker once we have a better one
         if (accuracy > MAX_DISPLAY_ACCURACY_METERS && hasGoodFixRef.current) {
@@ -275,22 +379,16 @@ export default function TrackPage() {
 
         // First usable sample after Start/Resume anchors the trail without adding jump distance
         if (!lastSampleRef.current || needsResumeAnchorRef.current) {
-          lastSampleRef.current = { point, timestamp: now };
+          lastSampleRef.current = { ...fix, anchor: true };
           needsResumeAnchorRef.current = false;
           setCoordinates((prev) => [...prev, point]);
           return;
         }
 
-        const prevSample = lastSampleRef.current;
-        const stepMeters = haversineMeters(prevSample.point, point);
-        const dtSeconds = Math.max(0.5, (now - prevSample.timestamp) / 1000);
-        const speedMps = stepMeters / dtSeconds;
-        // Ignore drift inside the error circle and impossible GPS teleports
-        const minStep = Math.max(MIN_STEP_DISTANCE_METERS, Math.min(accuracy * 0.4, 12));
-        if (stepMeters < minStep || speedMps > MAX_RUNNING_SPEED_MPS) return;
-
-        lastSampleRef.current = { point, timestamp: now };
-        setCoordinates((prev) => [...prev, point]);
+        const stepMeters = gpsStep(lastSampleRef.current, fix);
+        if (stepMeters === null) return;
+        lastSampleRef.current = { ...fix, anchor: stepMeters === 0 };
+        setCoordinates((prev) => [...(stepMeters === 0 ? prev.slice(0, -1) : prev), point]);
         setDistanceMeters((prev) => prev + stepMeters);
       },
       (err) => {
@@ -318,6 +416,11 @@ export default function TrackPage() {
   }, [distanceMeters]);
 
   function handleStartRun() {
+    // iPhones only share their compass after a tap and a yes
+    const compass = window.DeviceOrientationEvent as unknown as { requestPermission?: () => Promise<string> } | undefined;
+    compass?.requestPermission?.().catch(() => {});
+    runIdRef.current = newRunId();
+    startedAtRef.current = new Date().toISOString();
     setElapsedSeconds(0);
     setDistanceMeters(0);
     setCoordinates([]);
@@ -325,7 +428,7 @@ export default function TrackPage() {
     needsResumeAnchorRef.current = false;
     const fix = lastFixRef.current;
     if (fix && fix.accuracy <= MAX_ACCEPTABLE_ACCURACY_METERS) {
-      lastSampleRef.current = { point: fix.point, timestamp: fix.timestamp };
+      lastSampleRef.current = { ...fix, anchor: true };
       setCoordinates([fix.point]);
     }
     setFollowRunner(true);
@@ -347,19 +450,11 @@ export default function TrackPage() {
     haptic(20);
   }
 
-  function handleStopTap() {
-    if (!confirmStop) {
-      setConfirmStop(true);
-      haptic(10);
-      return;
-    }
-    setConfirmStop(false);
+  function handleStopRun() {
     haptic([30, 40, 30]);
-    handleStopRun();
-  }
-
-  async function handleStopRun() {
+    setShowAllStats(false);
     setRunStatus('idle');
+    saveDraft(null);
     lastSampleRef.current = null;
     needsResumeAnchorRef.current = false;
 
@@ -370,32 +465,24 @@ export default function TrackPage() {
       return;
     }
 
-    setSavingRun(true);
-    try {
-      const hour = new Date().getHours();
-      const timeLabel =
-        hour < 11 ? 'Morning' : hour < 17 ? 'Afternoon' : hour < 21 ? 'Evening' : 'Night';
-      const finalCoords = coordinates.length > 0 ? coordinates : [currentPosition];
-      const { run, territory: terr } = await createRun({
-        title: `${timeLabel} Aura Run`,
-        distanceMeters,
-        durationSeconds: elapsedSeconds,
-        avgPaceSecPerKm,
-        calories,
-        mapStyle,
-        auraTheme,
-        coordinates: finalCoords,
-      });
-
-      setSavedRuns((prev) => [run, ...prev]);
-      setCompletedRun(run);
-      setCompletedTerritory(terr ?? null);
-      setTerritoryRefresh((n) => n + 1);
-    } catch (err) {
-      setGpsNotice(err instanceof Error ? err.message : 'Could not save run');
-    } finally {
-      setSavingRun(false);
-    }
+    const hour = new Date(startedAtRef.current).getHours();
+    const timeLabel =
+      hour < 11 ? 'Morning' : hour < 17 ? 'Afternoon' : hour < 21 ? 'Evening' : 'Night';
+    // Onto the phone first, then online, so a failed save can be tried again
+    addPending({
+      id: runIdRef.current,
+      createdAt: startedAtRef.current,
+      title: `${timeLabel} Aura Run`,
+      distanceMeters,
+      durationSeconds: Math.max(1, elapsedSeconds),
+      avgPaceSecPerKm,
+      calories,
+      mapStyle,
+      auraTheme,
+      coordinates,
+    });
+    if (user) uploadPending();
+    else sync();
   }
 
   function handleLogout() {
@@ -404,19 +491,73 @@ export default function TrackPage() {
     router.replace('/login');
   }
 
-  function loadPastRunOnMap(run: RunSession) {
-    if (runStatus !== 'idle') return;
-    if (run.coordinates.length > 0) {
-      setCoordinates(run.coordinates);
-      setCurrentPosition(run.coordinates[run.coordinates.length - 1]);
-      setFollowRunner(true);
-    }
-    setShowHistoryDrawer(false);
+  // Runs are listed without their routes, which are big. Each route is fetched once, when it's first needed.
+  async function loadRoute(run: RunSession): Promise<[number, number][]> {
+    const route = run.coordinates ?? routesRef.current.get(run.id) ?? (await fetchRun(run.id)).run.coordinates ?? [];
+    routesRef.current.set(run.id, route);
+    return route;
   }
 
-  const activeTheme = AURA_THEMES[auraTheme];
-  const activeStyleLabel =
-    OPENFREEMAP_STYLES.find((s) => s.key === mapStyle)?.label.split(' ')[0] || 'Dark';
+  async function loadPastRunOnMap(run: RunSession) {
+    if (runStatusRef.current !== 'idle') return;
+    setShowHistoryDrawer(false);
+    wantedRouteRef.current = run.id;
+    setBusyText('Loading the route…');
+    try {
+      const route = await loadRoute(run);
+      // The wait can be long: skip it if a run has started or another one was tapped
+      if (route.length === 0 || runStatusRef.current !== 'idle' || wantedRouteRef.current !== run.id) return;
+      // Stop following, or the next GPS update pulls the map away. A copy, so tapping the same run zooms to it again.
+      setFollowRunner(false);
+      setCoordinates([...route]);
+    } catch (err) {
+      if (wantedRouteRef.current !== run.id) return;
+      showSyncError(err, "Couldn't load that route.", () => {
+        setSyncError(null);
+        loadPastRunOnMap(run);
+      });
+    } finally {
+      if (wantedRouteRef.current === run.id) setBusyText(null);
+    }
+  }
+
+  const mapTools = [
+    {
+      label: runStatus === 'idle' ? 'Saved runs' : 'Show whole route',
+      onClick: () => {
+        if (runStatus === 'idle') return setShowHistoryDrawer(true);
+        setFollowRunner(false);
+        setFitSignal((n) => n + 1);
+      },
+      node: <Route className="h-5 w-5" />,
+    },
+    runStatus === 'idle' && {
+      label: showTerritory ? 'Hide territory' : 'Show territory',
+      onClick: () => setShowTerritory((v) => !v),
+      node: <Flag className={`h-5 w-5 ${showTerritory ? 'fill-white' : ''}`} />,
+    },
+    {
+      label: is3D ? 'Switch to 2D' : 'Switch to 3D',
+      onClick: () => setIs3D((v) => !v),
+      node: <span className="text-sm font-bold">{is3D ? '2D' : '3D'}</span>,
+    },
+    {
+      label: 'Center on me',
+      onClick: () => setFollowRunner(true),
+      node: <Navigation className={`h-5 w-5 ${followRunner ? 'fill-white' : ''}`} />,
+    },
+  ].map((b) => b && (
+    <button
+      key={b.label}
+      type="button"
+      aria-label={b.label}
+      onClick={b.onClick}
+      className="pointer-events-auto flex h-[52px] w-[52px] touch-manipulation items-center justify-center rounded-full bg-black/80 text-white shadow-lg ring-1 ring-white/10 active:scale-95"
+    >
+      {b.node}
+    </button>
+  ));
+  const facing = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round((((bearing % 360) + 360) % 360) / 45) % 8];
 
   if (!authReady) {
     return (
@@ -442,6 +583,7 @@ export default function TrackPage() {
         onUserPan={() => setFollowRunner(false)}
         is3D={is3D}
         northSignal={northSignal}
+        fitSignal={fitSignal}
         onBearingChange={setBearing}
         territory={territory}
         showTerritory={showTerritory}
@@ -469,57 +611,66 @@ export default function TrackPage() {
         <button
           type="button"
           onClick={() => setNorthSignal((n) => n + 1)}
-          aria-label="Reset map to north"
-          className="pointer-events-auto flex h-12 w-12 touch-manipulation items-center justify-center rounded-full bg-black/80 shadow-lg ring-1 ring-white/10 active:scale-95"
+          aria-label={`Map faces ${facing}. Reset to north`}
+          className="pointer-events-auto relative flex h-[52px] w-[52px] touch-manipulation items-center justify-center rounded-full bg-black/80 text-xs font-bold shadow-lg ring-1 ring-white/10 active:scale-95"
         >
-          <span
-            className="flex h-full w-full items-center justify-center text-base font-bold text-white"
-            style={{ transform: `rotate(${-bearing}deg)` }}
-          >
-            <span className="absolute top-1 h-0 w-0 border-x-[4px] border-b-[7px] border-x-transparent border-b-pink-500" />
-            N
-          </span>
+          <svg viewBox="0 0 48 48" aria-hidden="true" className="absolute inset-0" style={{ transform: `rotate(${-bearing}deg)` }}>
+            {Array.from({ length: 12 }, (_, i) => (
+              <path
+                key={i}
+                d={i % 3 ? 'M24 5v5' : 'M24 4l3.5 6h-7z'}
+                transform={`rotate(${i * 30} 24 24)`}
+                className={i % 3 ? 'stroke-zinc-400' : i === 0 ? 'fill-pink-500' : 'fill-white'}
+              />
+            ))}
+          </svg>
+          {facing}
         </button>
       </div>
 
-      {/* Right-edge map tools (idle only) */}
+      {/* Right-edge map tools; during a run they sit above the stats card */}
       {runStatus === 'idle' && (
         <div className="pointer-events-none absolute bottom-[240px] right-0 z-20 mx-auto flex w-full max-w-md justify-end px-4">
-          <div className="pointer-events-auto flex flex-col gap-3">
-            {[
-              { label: 'Saved runs', onClick: () => setShowHistoryDrawer(true), node: <Route className="h-5 w-5" /> },
-              {
-                label: showTerritory ? 'Hide territory' : 'Show territory',
-                onClick: () => setShowTerritory((v) => !v),
-                node: <Flag className={`h-5 w-5 ${showTerritory ? 'fill-white' : ''}`} />,
-              },
-              {
-                label: is3D ? 'Switch to 2D' : 'Switch to 3D',
-                onClick: () => setIs3D((v) => !v),
-                node: <span className="text-sm font-bold">{is3D ? '3D' : '2D'}</span>,
-              },
-              {
-                label: 'Center on me',
-                onClick: () => setFollowRunner(true),
-                node: <Navigation className={`h-5 w-5 ${followRunner ? 'fill-white' : ''}`} />,
-              },
-            ].map((b) => (
-              <button
-                key={b.label}
-                type="button"
-                aria-label={b.label}
-                onClick={b.onClick}
-                className="flex h-[52px] w-[52px] touch-manipulation items-center justify-center rounded-full bg-black/80 text-white shadow-lg ring-1 ring-white/10 active:scale-95"
-              >
-                {b.node}
-              </button>
-            ))}
-          </div>
+          <div className="flex flex-col gap-3">{mapTools}</div>
         </div>
       )}
 
       {/* Bottom dock */}
-      <section className="pointer-events-none absolute inset-x-0 bottom-0 z-20 mx-auto flex max-w-md flex-col gap-2.5 px-3.5 safe-bottom">
+      <section
+        className={`pointer-events-none absolute inset-x-0 bottom-0 z-20 mx-auto flex max-w-md flex-col gap-2.5 px-3.5 ${
+          runStatus === 'idle' ? 'safe-bottom' : ''
+        }`}
+      >
+        {runStatus !== 'idle' && !showAllStats && <div className="mb-1 flex flex-col items-end gap-3">{mapTools}</div>}
+
+        {runStatus === 'idle' && (busyText || syncError) && (
+          <div className="flex justify-center">
+            <div
+              role="status"
+              className="glass-pill pointer-events-auto inline-flex max-w-full items-center gap-3 rounded-2xl px-3 py-2 text-[11px] text-zinc-100"
+            >
+              {busyText ?? syncError?.text}
+              {!busyText && (
+                <button
+                  type="button"
+                  onClick={syncError?.retry}
+                  className="min-h-[44px] shrink-0 touch-manipulation rounded-xl bg-white/10 px-4 text-sm font-semibold active:scale-[0.98]"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {showTerritory && (territory?.tooWide || territory?.truncated) && (
+          <div className="flex justify-center">
+            <div className="glass-pill inline-flex max-w-full items-center rounded-2xl px-3 py-2 text-[11px] text-zinc-200">
+              Zoom in to see all tiles
+            </div>
+          </div>
+        )}
+
         {gpsNotice && (
           <div className="flex justify-center">
             <div className="glass-pill pointer-events-auto inline-flex max-w-full items-center rounded-2xl border-amber-400/35 px-3 py-2 text-[11px] text-amber-200">
@@ -610,126 +761,68 @@ export default function TrackPage() {
           </>
         ) : (
           <>
-            {!followRunner && (
-              <div className="flex justify-end">
+            <div className="pointer-events-auto rounded-[28px] border border-white/10 bg-black p-4">
+              <div className="flex items-center justify-between">
+                <Footprints aria-hidden="true" className="h-6 w-6 text-zinc-500" />
+                <p role="timer" aria-label="Time" className="text-3xl font-semibold text-pink-500 tabular-nums">
+                  {formatDuration(elapsedSeconds)}
+                </p>
                 <button
                   type="button"
-                  onClick={() => setFollowRunner(true)}
-                  className="glass-pill pointer-events-auto flex min-h-[44px] touch-manipulation items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold text-cyan-300 active:scale-[0.96]"
+                  onClick={() => setShowAllStats((v) => !v)}
+                  aria-expanded={showAllStats}
+                  aria-label={showAllStats ? 'Show fewer stats' : 'Show all stats'}
+                  className="-m-2.5 flex h-11 w-11 touch-manipulation items-center justify-center"
                 >
-                  <Compass className="h-4 w-4" />
-                  Recenter
+                  {showAllStats ? <Minimize2 className="h-5 w-5" /> : <Maximize2 className="h-5 w-5" />}
                 </button>
               </div>
-            )}
-        {/* Live Telemetry Glass Card */}
-        <div className="glass-panel pointer-events-auto rounded-[28px] p-4">
-          {/* GPS Accuracy Pill + Aura Palette Row (hidden while running to keep the HUD calm) */}
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <div className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-black/50 px-3 py-1 text-[11px] font-semibold text-emerald-300">
-              <Navigation className="h-3 w-3" />
-              <span>{gpsAccuracy !== null ? `GPS ±${gpsAccuracy}m` : 'Live GPS Ready'}</span>
+
+              {showAllStats && (
+                <div className="mt-5 text-center">
+                  <p className="text-[clamp(64px,22vw,96px)] font-semibold leading-none tabular-nums">{formatDistanceKm(distanceMeters)}</p>
+                  <p className="mt-1 text-sm text-zinc-400">Distance (km)</p>
+                </div>
+              )}
+              <div className={`mt-3 grid text-center ${showAllStats ? 'grid-cols-3' : 'grid-cols-2'}`}>
+                {[
+                  [formatPace(avgPaceSecPerKm), 'Pace (/km)'],
+                  ...(showAllStats
+                    ? [
+                        [String(calories), 'Kcal'],
+                        [String(liveTiles.length), 'Tiles'],
+                      ]
+                    : [[formatDistanceKm(distanceMeters), 'Distance (km)']]),
+                ].map(([value, label]) => (
+                  <div key={label}>
+                    <p className={`font-semibold tabular-nums ${showAllStats ? 'text-3xl' : 'text-[40px] leading-tight'}`}>{value}</p>
+                    <p className="text-sm text-zinc-400">{label}</p>
+                  </div>
+                ))}
+              </div>
+              <p className="mt-2 text-center text-xs text-zinc-400">Keep the screen on. Locking the phone stops GPS.</p>
             </div>
 
-          </div>
-
-          {/* Glanceable centered distance */}
-          <div className="text-center">
-            <p className="text-[10px] font-semibold tracking-[0.2em] text-zinc-400 uppercase">
-              Distance
-            </p>
-            <div className="flex items-baseline justify-center gap-1.5">
-              <span className="font-mono text-[clamp(52px,17vw,72px)] font-bold leading-none tracking-tight text-white tabular-nums">
-                {formatDistanceKm(distanceMeters)}
-              </span>
-              <span className="text-base font-semibold text-cyan-300">km</span>
-            </div>
-          </div>
-
-          {/* Secondary metrics: equal-width columns, never overflow on 320px screens */}
-          <div className="mt-3 grid grid-cols-3 divide-x divide-white/10 rounded-2xl border border-white/10 bg-black/30 py-2.5 text-center">
-            <div className="min-w-0 px-1">
-              <p className="flex items-center justify-center gap-1 text-[10px] text-zinc-400 uppercase">
-                <Timer className="h-3 w-3 text-indigo-400" />
-                Time
-              </p>
-              <p className="mt-0.5 font-mono text-lg font-semibold text-white tabular-nums">
-                {formatDuration(elapsedSeconds)}
-              </p>
-            </div>
-            <div className="min-w-0 px-1">
-              <p className="flex items-center justify-center gap-1 text-[10px] text-zinc-400 uppercase">
-                <Activity className="h-3 w-3 text-cyan-400" />
-                Pace
-              </p>
-              <p className="mt-0.5 font-mono text-lg font-semibold text-white tabular-nums">
-                {formatPace(avgPaceSecPerKm)}
-              </p>
-            </div>
-            <div className="min-w-0 px-1">
-              <p className="flex items-center justify-center gap-1 text-[10px] text-zinc-400 uppercase">
-                <Flame className="h-3 w-3 text-pink-400" />
-                Kcal
-              </p>
-              <p className="mt-0.5 font-mono text-lg font-semibold text-white tabular-nums">
-                {calories}
-              </p>
-            </div>
-          </div>
-
-          {/* Thumb-zone run controls: large targets, tap-twice to stop */}
-          <div className="mt-3 flex items-center gap-2.5">
-
-            {runStatus === 'running' && (
-              <>
+            <div className="pointer-events-auto -mx-3.5 flex gap-2.5 rounded-t-[32px] bg-[#1c1c1e] px-5 pt-5 safe-bottom">
+              <button
+                type="button"
+                onClick={runStatus === 'running' ? handlePauseRun : handleResumeRun}
+                className="flex min-h-[64px] flex-1 touch-manipulation select-none items-center justify-center gap-2.5 rounded-full bg-[#1414ff] text-lg font-semibold active:scale-[0.98]"
+              >
+                {runStatus === 'running' ? <Pause className="h-6 w-6 fill-current" /> : <Play className="h-5 w-5 fill-current" />}
+                {runStatus === 'running' ? 'Pause' : 'Resume'}
+              </button>
+              {runStatus === 'paused' && (
                 <button
                   type="button"
-                  onClick={handlePauseRun}
-                  className="flex min-h-[60px] flex-1 touch-manipulation select-none items-center justify-center gap-2 rounded-2xl border border-white/15 bg-white/10 text-base font-semibold text-white active:scale-[0.98]"
-                >
-                  <Pause className="h-5 w-5" />
-                  Pause
-                </button>
-                <button
-                  type="button"
-                  disabled={savingRun}
-                  onClick={handleStopTap}
-                  className={`flex min-h-[60px] touch-manipulation select-none items-center justify-center gap-2 rounded-2xl border px-5 text-sm font-semibold active:scale-[0.98] disabled:opacity-50 ${
-                    confirmStop
-                      ? 'border-rose-300 bg-rose-500 text-white'
-                      : 'border-rose-400/35 bg-rose-500/20 text-rose-200'
-                  }`}
-                >
-                  <Square className="h-4 w-4 fill-current" />
-                  {savingRun ? 'Saving...' : confirmStop ? 'Tap to confirm' : 'Stop'}
-                </button>
-              </>
-            )}
-
-            {runStatus === 'paused' && (
-              <>
-                <button
-                  type="button"
-                  onClick={handleResumeRun}
-                  className={`flex min-h-[60px] flex-1 touch-manipulation select-none items-center justify-center gap-2 rounded-2xl bg-gradient-to-r ${activeTheme.badgeClass} text-base font-bold text-white active:scale-[0.98]`}
-                >
-                  <Play className="h-5 w-5 fill-current" />
-                  Resume
-                </button>
-                <button
-                  type="button"
-                  disabled={savingRun}
                   onClick={handleStopRun}
-                  className="flex min-h-[60px] touch-manipulation select-none items-center justify-center gap-2 rounded-2xl border border-emerald-400/40 bg-emerald-500/20 px-5 text-sm font-semibold text-emerald-200 active:scale-[0.98] disabled:opacity-50"
+                  className="flex min-h-[64px] flex-1 touch-manipulation select-none items-center justify-center gap-2.5 rounded-full border border-white/40 bg-[#303030] text-lg font-semibold active:scale-[0.98]"
                 >
                   <Square className="h-4 w-4 fill-current" />
-                  {savingRun ? 'Saving...' : 'Finish'}
+                  Finish
                 </button>
-              </>
-            )}
-          </div>
-        </div>
-
+              )}
+            </div>
           </>
         )}
       </section>
@@ -746,12 +839,36 @@ export default function TrackPage() {
           >
             <div className="mx-auto mb-4 h-1 w-10 rounded-full bg-white/20" />
             <div className="flex items-center gap-3">
-              <AuraLogo size="md" />
+              {user?.avatar ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={user.avatar} alt="" className="h-11 w-11 rounded-full object-cover" />
+              ) : (
+                <AuraLogo size="md" />
+              )}
               <div className="min-w-0">
                 <p className="truncate text-base font-bold">{user?.name || 'Runner'}</p>
                 <p className="truncate text-xs text-zinc-400">{user?.email}</p>
               </div>
             </div>
+
+            {user && (
+              <div className="mt-4 divide-y divide-white/10 rounded-2xl border border-white/10 bg-white/[0.04]">
+                {[
+                  ['name', 'Name', user.name],
+                  ['picture', 'Picture', user.avatar ? 'Added' : 'None'],
+                  ['gender', 'Gender', user.gender ?? 'Not set'],
+                  ['activities', 'Activities', user.activities.join(', ') || 'None'],
+                  ['privacy', 'Privacy', user.isPublic ? 'Public' : 'Private'],
+                  ...(user.phoneAvailable ? [['phone', 'Phone', user.phone ?? 'Not verified']] : []),
+                ].map(([step, label, value]) => (
+                  <Link key={step} href={`/welcome?edit=${step}`} className="flex min-h-[48px] touch-manipulation items-center gap-3 px-4 text-sm">
+                    <span className="font-semibold">{label}</span>
+                    <span className="min-w-0 flex-1 truncate text-right text-zinc-400">{value}</span>
+                    <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0 text-zinc-500" />
+                  </Link>
+                ))}
+              </div>
+            )}
 
             <h3 className="mt-5 text-xs font-semibold tracking-[0.18em] text-zinc-400 uppercase">Map style</h3>
             <div className="mt-2 grid grid-cols-2 gap-2.5">
@@ -825,6 +942,17 @@ export default function TrackPage() {
                   Sign out
                 </button>
               )}
+              <div className="mt-1 flex flex-wrap items-center justify-center">
+                <Link href="/privacy" className="inline-flex min-h-[44px] touch-manipulation items-center px-3 text-xs text-zinc-400">
+                  How we use your data
+                </Link>
+                <DeleteAccount
+                  onDeleted={() => {
+                    forgetUser(); // needs the sign-in to know whose data to remove
+                    handleLogout();
+                  }}
+                />
+              </div>
             </div>
           </div>
         </div>
@@ -861,7 +989,9 @@ export default function TrackPage() {
             <div className="max-h-[50dvh] space-y-2.5 overflow-y-auto overscroll-contain pr-1">
               {savedRuns.length === 0 ? (
                 <p className="rounded-2xl border border-white/10 bg-white/[0.03] p-4 text-center text-xs text-zinc-400">
-                  No saved runs yet. Press Start Run to record your first route.
+                  {user
+                    ? 'No saved runs yet. Press Start Run to record your first route.'
+                    : "Your runs haven't loaded yet."}
                 </p>
               ) : (
                 savedRuns.map((run) => (
@@ -915,6 +1045,8 @@ export default function TrackPage() {
         <TemplatesSheet
           runs={savedRuns}
           initialRunId={completedRun?.id ?? savedRuns[0]?.id}
+          loaded={user !== null}
+          loadRoute={loadRoute}
           onClose={() => setShowTemplates(false)}
         />
       )}

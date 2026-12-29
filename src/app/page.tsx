@@ -3,32 +3,14 @@
 import { useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { AuraLogo } from '@/components/AuraLogo';
-import { fetchCurrentUser, getStoredToken } from '@/lib/api';
+import { getStoredToken } from '@/lib/api';
 
 export default function HomePage() {
   const router = useRouter();
 
   useEffect(() => {
-    let active = true;
-
-    async function checkSession() {
-      const token = getStoredToken();
-      if (!token) {
-        router.replace('/login');
-        return;
-      }
-      try {
-        await fetchCurrentUser();
-        if (active) router.replace('/track');
-      } catch {
-        if (active) router.replace('/login');
-      }
-    }
-
-    checkSession();
-    return () => {
-      active = false;
-    };
+    // The tracker checks the session itself and sends expired ones to /login.
+    router.replace(getStoredToken() ? '/track' : '/login');
   }, [router]);
 
   return (
